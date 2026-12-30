@@ -26,6 +26,8 @@ The PTP grandmaster must speak the IEEE 802.1AS profile.
 A suitable Linux grandmaster can use a GPS module and [SatPulse](https://satpulse.net/) to synchronize an Ethernet port's PTP hardware clock.
 `ptp4l` from [linuxptp](https://www.linuxptp.org/) serves time from that clock.
 Configure `ptp4l` with the `gPTP.cfg` supplied with linuxptp so that it uses the 802.1AS profile required by the Mac.
+Set `priority1` in that file to a value below 248.
+The supplied value is 248, the same as the Mac's, which leaves the choice of grandmaster to the clock class and the fields compared after it.
 
 Separately, each link on the path between the grandmaster and the Mac must pass the 802.1AS peer-delay check.
 The TimeSync port used here reports a fixed upper limit of 1000 ns and does not become `asCapable` when the measured delay exceeds it.
@@ -85,7 +87,7 @@ The library loads the private framework at run time.
 
 The Mac code was first verified on a single Mac mini M4 running macOS 15.7.7 with TimeSync 1340.13.
 The refclock continues to work without code changes on the same Mac running macOS Tahoe 26.6.2 with TimeSync 1460.2.
-If another macOS release renames a class or selector, the library fails at start-up and names the missing class or selector.
+If another macOS release renames a class, selector or callback that the library uses, the library fails at start-up and names what is missing.
 `tsdump` then shows what the class provides in that release.
 The refclock has to run as root only because chrony creates its socket with permissions that allow only root to write to it.
 

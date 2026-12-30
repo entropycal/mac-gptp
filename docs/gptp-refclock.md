@@ -58,13 +58,15 @@ The state is determined by a sequence of checks, and the first check that fails 
 - `noport`: there is no gPTP port on the interface.
 - `notcapable`: the port has no gPTP peer, or the peer-delay measurement has not passed.
 - `owngm`: the Mac is its own grandmaster.
-  The Mac announces itself with priority1 248 and clock class 248, so any real grandmaster wins the election.
+  The Mac announces itself with priority1 248 and clock class 248.
+  The election compares priority1 first, so a grandmaster with a lower priority1 always wins.
 - `unlocked`: the domain has chosen the external grandmaster, but its servo has not yet locked.
 - `notptp`: the domain is locked, but the conversion does not report the PTP timescale from that grandmaster.
 - `settling`: the domain is locked; samples will be sent once `--settle` seconds (5) have passed without disturbance.
 - `locked`: samples are being sent.
 
 A loss of lock, grandmaster change, clock reset or timeout moves the state back and restarts the settling period.
+Timeouts reach the program only if it can register for the port's events; it reports once if it cannot.
 Unplugging the cable takes the port out of the asCapable state and returns the domain to the Mac's own clock.
 The refclock then stops sending samples.
 
@@ -85,6 +87,7 @@ Each record contains:
 - counts: syncs seen since the previous record, grandmaster changes, and the port's measurement counters.
 
 Use `offset_ns` to assess how well chrony is tracking the grandmaster.
+It has a value only in the `settling` and `locked` states; otherwise it is `nan`, or `null` in JSON.
 Its RMS over a run is the error of the system clock relative to the grandmaster, as seen by the refclock.
 The RMS that chrony itself reports is an output of chrony's model and can be smaller than the physical residual.
 Changes in `rate_ppb` between records show the oscillator's frequency wander.
@@ -104,17 +107,38 @@ Comparison with the adapter clock showed that the wander came from the oscillato
 - `--utc-offset N`: TAI minus UTC in seconds (37, correct since 2017).
   The announce carries this value, but the framework does not expose it.
   It must therefore be configured explicitly.
-  Every sample goes to chrony with the leap flag clear; chrony takes leap seconds from its NTP sources.
+  See [Leap seconds](#leap-seconds).
 - `--settle S`: how long the domain must be locked and undisturbed before samples are sent (5).
 - `--brackets N` and `--max-bracket US`: each sample reads mach time on both sides of the system clock reading, N times (4), and keeps the narrowest pair.
   A bracket wider than the limit (5 us) indicates that the thread was preempted.
   The sample is recorded but not sent.
-  Mach time ticks at 24 MHz on Apple silicon, so a bracket reads as either 0 or 41 ns.
+  The program reads the system clock with `ntp_gettime`, which returns nanoseconds; `CLOCK_REALTIME` is truncated to a microsecond.
 - `--timeout S`: how long to wait for the TimeSync daemon (2).
 - `--log PATH`: the measurement file.
 - `-j, --json`: write the measurement file as JSON lines instead of space-separated columns.
 - `--os-log`: send events to the unified log instead of stderr.
 - `-h, --help`: print command-line help.
+
+## Leap seconds
+
+Every sample goes to chrony with the leap flag clear, so the refclock never announces a leap second.
+NTP servers marked `noselect` do not announce one to chrony either, because only selectable sources have a vote.
+After a leap second, a fixed `--utc-offset` is wrong by one second until the program is restarted with the new value.
+
+To avoid this, send TAI to chrony and let chrony subtract the offset, using a list of leap seconds:
+
+    sudo gptp-refclock --utc-offset 0 en14
+
+Add the `tai` option to the `refclock` line in `chrony.conf`, and name the list:
+
+    refclock SOCK /var/run/chrony.gptp.sock refid GPTP tai poll 1 filter 1 precision 3e-7 minsamples 8 maxsamples 12 prefer
+    leapseclist /usr/local/etc/leap-seconds.list
+
+chrony 4.9 looks up the offset for each sample in this list, and also takes the leap second itself from it.
+macOS does not include the file.
+The IERS publishes it at <https://hpiers.obspm.fr/iers/bul/bulc/ntp/leap-seconds.list>.
+Each edition has an expiry date, so the file has to be updated.
+With `--utc-offset 0`, `offset_ns` in the measurement file includes the difference between TAI and UTC.
 
 ## What the runs showed
 

@@ -34,8 +34,9 @@ It then polls the pin in a window extending `--window` (100 ms) either side of t
 The start of a chosen window must be at least `--window-margin` (50 ms) in the future.
 This leaves time to convert the domain-time bounds to mach deadlines and sleep until polling begins.
 The program timestamps an edge in mach absolute time at the midpoint between the last asserted reading and the first clear reading, then converts that timestamp through the gPTP mapping.
+It rejects the edge if the grandmaster has changed since the start of the window was chosen.
 A wide polling bracket indicates that the process was preempted, making its midpoint an unreliable timestamp for the pulse.
-The program therefore rejects an edge whose bracket half-width exceeds `--max-uncertainty` (150 us).
+The program therefore rejects an edge that could be further than `--max-uncertainty` (300 us) from its timestamp.
 The collection period defaults to 600 seconds and can be changed with `-t`.
 At the end of the run, the program prints one value to stdout: the median position of the edge after the gPTP second, in seconds.
 It writes the count, quartiles, minimum and median uncertainty to stderr, with a progress line every `--report` seconds.
@@ -47,7 +48,8 @@ Since chrony adds `offset` to each sample, the printed value can be used directl
 
 ## Precision
 
-Polling locates each edge to within half the width of its bracket, about 45 us on a quiet Mac.
+A read can sample the pin at any point between its start and its end.
+Polling therefore locates each edge only to within the two reads around it, about 90 us either way on a quiet Mac.
 The median has a precision of about 3 us after ten minutes and about 1.5 us after an hour.
 The delays in the serial path are one-sided, so the median estimates the typical measurement bias and the minimum gives a lower bound.
 Below a microsecond the result is limited by the mapping's own fixed offset, which nothing on the Mac can measure.
@@ -72,15 +74,15 @@ While the domain is not locked to an external grandmaster, the program waits and
 - `-t, --time SECONDS`: how long to collect edges (600).
 - `--window US`: how far either side of the predicted second to poll (100000).
 - `--window-margin US`: how far in the future the start of a newly chosen polling window must be (50000).
-- `--max-uncertainty US`: reject an edge whose bracket half-width exceeds this (150).
+- `--max-uncertainty US`: reject an edge that could be further than this from its timestamp (300).
 - `--utc-offset N`: TAI minus UTC (37), needed to locate the UTC second in gPTP time.
 - `--report SECONDS`: interval between progress lines on stderr (60).
 - `--state-interval S`: interval between state checks while the port or domain is not ready (0.5).
 - `--log PATH`: write a record for each edge.
 - `-j, --json`: write the record file as JSON lines instead of space-separated columns.
-  Each record uses the same JSON format as a timestamp event from `satpulsetool sdp -j`.
+  The `timestamp` and `tRead` fields are those of a timestamp event from `satpulsetool sdp -j`; there is no `chan` field.
   `timestamp` gives the edge time on the gPTP clock as TAI seconds and nanoseconds, while `tRead` gives the system time of the read that detected it.
-  The `uncertainty` field gives the bracket half-width in seconds, as it does for edges from SatPulse's serial mode.
+  The `uncertainty` field gives the furthest the edge can be from `timestamp`, in seconds.
   The fractional part of `timestamp` is the position of the edge after the second.
   Without `-j`, the same fields are written as space-separated columns, with the date and time of the read in UTC first, under a `#` line giving the column names.
 - `--timeout SECONDS`: how long to wait for the TimeSync daemon (2).

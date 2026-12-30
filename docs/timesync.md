@@ -43,10 +43,18 @@ Every conversion that the framework offers is an evaluation of this mapping.
   An attempt to remove a port owned by another process fails with IOErrorDomain -536870160.
   The library therefore removes a port only if its own process added it.
 - `ports` returns freshly created wrapper objects on every call, so a port must be looked up by `interfaceName` each time rather than cached.
+  The domain can also hold UDP and unicast ports on the same interface.
+  The link-layer port is the one whose class is `TSgPTPEthernetPort`.
   The port object on which `addClient:` was called is kept, since the callbacks come through it.
 - The delegate selectors are those of the `TSClockClient` and `TSgPTPNetworkPortClient` protocols, all optional, with the clock or port as the last argument.
   Callbacks for lock state, grandmaster change and master change arrived on a framework thread within a few tens of milliseconds of a grandmaster change.
-  `didProcessSync:` and the port's asCapable callback were not observed.
+  `didProcessSync:` was not observed.
+- The framework registers a clock for kernel notifications when it creates the object, but not a port.
+  After `addClient:`, the user of a port must call `registerAsyncCallbackError:` to receive its asCapable, sync timeout and announce timeout callbacks.
+  Before `removeClient:`, it must call `deregisterAsyncCallbackError:`.
+- Each clock delivers callbacks on its own dispatch queue, and all ports share another, so callbacks from a clock and a port can overlap.
+  The framework holds a lock while it calls its clients, and `addClient:` and `removeClient:` take the same lock.
+  A callback must therefore not call them.
   The programs therefore poll the state at every interval and use events only to restart their settling period.
 - `getMachAbsoluteRateRatioNumerator:denominator:machAnchor:andDomainAnchor:withError:` returns the affine mapping.
   When the Mac is its own grandmaster the ratio is exactly the mach timebase, and the anchors move once a second.

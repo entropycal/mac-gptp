@@ -12,7 +12,7 @@ The library loads it at run time with `dlopen`.
 The interface is plain C.
 Value types are structs whose names have the `gptp_` prefix.
 A connection to the framework is represented by an opaque `gptp_t` handle.
-Every function takes this handle as its first argument.
+Every function that uses the connection takes this handle as its first argument.
 No privilege or entitlement is needed.
 
 ## What it gives
@@ -46,15 +46,17 @@ Mach times use the ticks returned by `mach_absolute_time`, since this is the uni
     gptp_close(g);
 
 `gptp_open` connects to the TimeSync daemon.
-It uses `respondsToSelector` to check every class and selector required by the library.
-If a macOS release has renamed one of them, `gptp_open` fails and names the missing class or selector.
+It checks every class, selector and callback that the library uses.
+If a macOS release has renamed one of them, `gptp_open` fails and names what is missing.
 Framework changes are therefore detected at startup rather than by a later crash in the calling program.
 `tsdump` shows what the class provides in the new release, and the corresponding fix belongs in `gptp.m`.
 
-`gptp_port_add` adds a link-layer gPTP port to the interface, or adopts a port that another process has already added there.
+`gptp_port_add` adds a link-layer gPTP port to the interface, or adopts a link-layer port that another process has already added there.
+It ignores UDP and unicast ports on the interface.
 The kernel removes a port when the process that added it exits.
 Other processes can use the domain through the port while it exists.
 `gptp_close` removes the port only if the calling process added it.
+No callback runs after `gptp_close` returns.
 
 ## The domain
 
@@ -65,7 +67,8 @@ To detect an external time source, a program must therefore also check that the 
 The lock state dropped to 1 for a few tens of milliseconds during a grandmaster change.
 
 `gptp_port_state` fills a `struct gptp_port_state` for the port on an interface.
-It reports whether the port exists, is enabled and is asCapable.
+It reports whether the port exists, is enabled and is asCapable, and whether the connection is registered for the port's events.
+If the port went away and came back, the function registers for its events again.
 It also reports the identity and port number of the peer, the propagation delay with its minimum, maximum and limit, and the timestamping modes.
 A timestamping mode of 1 means hardware timestamping.
 
@@ -95,9 +98,12 @@ The PTP timescale flag is true even when the Mac is its own grandmaster, so by i
 These include lock-state changes, the beginning and end of a grandmaster change, a master change, a clock reset, sync and announce timeouts, termination of the port service, and interruption of the daemon connection.
 The events are enumerated by `enum gptp_event`, and `gptp_event_name` gives the name of each.
 The callback runs on a thread owned by the framework and can be called whenever the kernel reports an event.
-It should record the event and return, leaving any reporting to the program's own loop.
+Events arrive one at a time.
+The callback should record the event and return, leaving any reporting to the program's own loop.
+It must not call a function that takes a `gptp_t`, because the framework holds a lock during the call that those functions can need.
+Once `gptp_set_event_handler` returns, the previous callback is no longer running and is not called again.
 On macOS 15.7, lock-state and grandmaster-change events arrived within a few tens of milliseconds of a grandmaster change.
-`GPTP_EV_SYNC` and `GPTP_EV_AS_CAPABLE` did not arrive.
+`GPTP_EV_SYNC` did not arrive.
 A program should therefore poll the state as well as handling events.
 
 ## Per-sync updates

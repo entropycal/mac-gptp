@@ -18,8 +18,8 @@
  * library speaks TAI; the caller applies the UTC offset, since the
  * framework has no trustworthy view of it.
  *
- * gptp_open resolves every class and selector it will use and fails with
- * the name of anything missing, so a macOS release that changes the
+ * gptp_open resolves every class, selector and callback it will use and fails
+ * with the name of anything missing, so a macOS release that changes the
  * framework breaks this library loudly at start-up, not a program later.
  * Written against TimeSync 1340.13 on macOS 15.7.7.  Nothing here needs a
  * privilege or an entitlement. */
@@ -44,7 +44,8 @@ struct gptp_domain_state {
 };
 
 struct gptp_port_state {
-	bool present;				/* a gPTP port exists on the interface */
+	bool present;				/* a link-layer gPTP port exists on the interface */
+	bool events;				/* this connection is registered for the port's events */
 	bool enabled, as_capable;		/* asCapable: 802.1AS accepted the link */
 	uint16_t port_number, remote_port_number;
 	int port_role;				/* 3 seen while following a grandmaster */
@@ -115,32 +116,41 @@ enum gptp_event {
 	GPTP_EV_MASTER_CHANGED,
 	GPTP_EV_CLOCK_RESET,
 	GPTP_EV_SYNC,			/* never seen on macOS 15.7; use gptp_sync_subscribe */
-	GPTP_EV_AS_CAPABLE,		/* arg: 1 or 0; never seen on macOS 15.7 */
+	GPTP_EV_AS_CAPABLE,		/* arg: 1 or 0 */
 	GPTP_EV_SYNC_TIMEOUT,
 	GPTP_EV_ANNOUNCE_TIMEOUT,
 	GPTP_EV_PORT_TERMINATED,
 	GPTP_EV_INTERRUPTED,		/* the daemon connection was interrupted */
 };
 
-/* Callbacks arrive on the framework's own thread, not the caller's. */
+/* Callbacks arrive on the framework's threads, not the caller's.  Events arrive
+ * one at a time, and so do sync updates, but the two can overlap.  A callback
+ * must record what it needs and return.  It must not call a function that takes
+ * a gptp_t: the framework holds a lock during the call that those functions can
+ * need. */
 typedef void (*gptp_event_fn)(void *ctx, enum gptp_event ev, int64_t arg);
 typedef void (*gptp_sync_fn)(void *ctx, const struct gptp_sync_update *u);
 
 /* Connect to the TimeSync daemon, waiting up to timeout_ns, and resolve
  * every class and selector used.  NULL on failure, with the reason in err. */
 gptp_t *gptp_open(uint64_t timeout_ns, char *err, size_t errlen);
-void gptp_close(gptp_t *g);		/* removes the port if this process added it */
+/* Removes the port if this process added it.  No callback runs after it returns. */
+void gptp_close(gptp_t *g);
 const char *gptp_framework_version(gptp_t *g);
 
-/* Events from the domain clock, the port and the daemon connection. */
+/* Events from the domain clock, the port and the daemon connection.  A NULL fn
+ * removes the handler.  The previous handler is not called after this returns. */
 void gptp_set_event_handler(gptp_t *g, gptp_event_fn fn, void *ctx);
 
 /* Add a link-layer gPTP port on the interface, or adopt one another process
- * has there, and register for its events.  The kernel removes a port when
- * the process that added it exits. */
+ * has there, and register for its events.  gptp_port_state reports whether the
+ * registration succeeded.  The kernel removes a port when the process that
+ * added it exits. */
 bool gptp_port_add(gptp_t *g, const char *ifname, char *err, size_t errlen);
 bool gptp_port_remove(gptp_t *g, char *err, size_t errlen);
-void gptp_port_state(gptp_t *g, struct gptp_port_state *st);	/* present = false if no port */
+/* present = false if no port.  Registers for events again if the port went away
+ * and came back. */
+void gptp_port_state(gptp_t *g, struct gptp_port_state *st);
 
 /* The domain. */
 void gptp_domain_state(gptp_t *g, struct gptp_domain_state *st);

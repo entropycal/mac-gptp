@@ -4,7 +4,7 @@
  * resolved once in gptp_open and checked with respondsToSelector, so a
  * renamed method fails at start-up with its name, not with a crash later.
  * The selectors and their type encodings were read from the framework on
- * macOS 15.7.7 (TimeSync 1340.13); probe/tsdump.m lists them. */
+ * macOS 15.7.7 (TimeSync 1340.13); tsdump.m lists them. */
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -13,14 +13,16 @@
 #include <string.h>
 #include <unistd.h>
 #include <mach/mach_time.h>
+#include <os/lock.h>
 #include "gptp.h"
 
 #define FRAMEWORK_DIR "/System/Library/PrivateFrameworks/TimeSync.framework"
 #define FRAMEWORK FRAMEWORK_DIR "/TimeSync"
 
-/* The delegate selectors, from the TSClockClient and TSgPTPNetworkPortClient
- * protocols; all optional, and the framework sends whichever the client
- * implements.  Declared here so the compiler accepts the methods. */
+/* The delegate selectors, from the TSClockClient, TSgPTPNetworkPortClient and
+ * TSClockManagerClient protocols; all optional, and the framework sends
+ * whichever the client implements.  Declared here so the compiler accepts the
+ * methods. */
 @protocol GPTPClockClient <NSObject>
 @optional
 - (void)didChangeLockStateTo:(int)state forClock:(id)clock;
@@ -40,13 +42,39 @@
 - (void)interruptedConnectionForClockManager:(id)manager;
 @end
 
+/* The framework calls clients from more than one queue: each clock has its own
+ * and the ports share another.  The lock makes the handler run one call at a
+ * time, and makes setHandler wait for a call in progress.  Never call the
+ * framework with it held: the framework holds its own client lock when it calls
+ * emit. */
 @interface GPTPClient : NSObject <GPTPClockClient>
-@property (nonatomic) gptp_event_fn fn;
-@property (nonatomic) void *ctx;
+@property (atomic) BOOL portTerminated;	/* the kernel has ended the watched port's service */
+- (void)setHandler:(gptp_event_fn)fn context:(void *)ctx;
 @end
 
-@implementation GPTPClient
-- (void)emit:(enum gptp_event)ev arg:(int64_t)arg { if (_fn) _fn(_ctx, ev, arg); }
+@implementation GPTPClient {
+	os_unfair_lock _lock;
+	gptp_event_fn _fn;
+	void *_ctx;
+}
+- (instancetype)init
+{
+	if ((self = [super init])) _lock = OS_UNFAIR_LOCK_INIT;
+	return self;
+}
+- (void)setHandler:(gptp_event_fn)fn context:(void *)ctx
+{
+	os_unfair_lock_lock(&_lock);
+	_fn = fn;
+	_ctx = ctx;
+	os_unfair_lock_unlock(&_lock);
+}
+- (void)emit:(enum gptp_event)ev arg:(int64_t)arg
+{
+	os_unfair_lock_lock(&_lock);
+	if (_fn) _fn(_ctx, ev, arg);
+	os_unfair_lock_unlock(&_lock);
+}
 - (void)didChangeLockStateTo:(int)state forClock:(id)clock { [self emit:GPTP_EV_LOCK_STATE arg:state]; }
 - (void)didBeginClockGrandmasterChangeForClock:(id)clock { [self emit:GPTP_EV_GM_CHANGE_BEGIN arg:0]; }
 - (void)didBeginClockGrandmasterChangeWithGrandmasterID:(uint64_t)gm localPort:(uint16_t)port forClock:(id)clock { [self emit:GPTP_EV_GM_CHANGE_BEGIN arg:(int64_t)gm]; }
@@ -59,7 +87,7 @@
 - (void)didChangeASCapable:(BOOL)capable forPort:(id)port { [self emit:GPTP_EV_AS_CAPABLE arg:capable ? 1 : 0]; }
 - (void)didSyncTimeoutForPort:(id)port { [self emit:GPTP_EV_SYNC_TIMEOUT arg:0]; }
 - (void)didAnnounceTimeoutForPort:(id)port { [self emit:GPTP_EV_ANNOUNCE_TIMEOUT arg:0]; }
-- (void)didTerminateServiceForPort:(id)port { [self emit:GPTP_EV_PORT_TERMINATED arg:0]; }
+- (void)didTerminateServiceForPort:(id)port { self.portTerminated = YES; [self emit:GPTP_EV_PORT_TERMINATED arg:0]; }
 - (void)interruptedConnectionForClockManager:(id)manager { [self emit:GPTP_EV_INTERRUPTED arg:0]; }
 @end
 
@@ -90,7 +118,8 @@
 
 struct gptp {
 	id clock_manager, gptp_manager, domain;
-	id port;			/* the port registered on, or nil */
+	id port;			/* the port being watched, or nil */
+	bool port_events;		/* registered for its kernel notifications */
 	NSString *ifname;
 	bool added_port;
 	GPTPClient *client;
@@ -116,6 +145,7 @@ typedef void (*msg_void_id)(id, SEL, id);
 typedef void (*msg_void_u64)(id, SEL, uint64_t);
 typedef BOOL (*msg_bool_id_pu16_perr)(id, SEL, id, uint16_t *, id __autoreleasing *);
 typedef BOOL (*msg_bool_id_perr)(id, SEL, id, id __autoreleasing *);
+typedef BOOL (*msg_bool_perr)(id, SEL, id __autoreleasing *);
 typedef BOOL (*msg_bool_4pu64_perr)(id, SEL, uint64_t *, uint64_t *, uint64_t *, uint64_t *, id __autoreleasing *);
 
 #define SEND(type, obj, sel, ...) ((type)objc_msgSend)((obj), sel_registerName(sel), ##__VA_ARGS__)
@@ -136,8 +166,10 @@ static const char *nserr(id e)
 }
 
 /* Every selector the file sends, checked against the class that must
- * answer it.  The port and sync classes are checked here too, before any
- * port exists, so a missing one fails in gptp_open. */
+ * answer it, and every callback it implements, checked against the protocol
+ * that declares it: the framework skips a callback it does not recognise
+ * without an error.  The port and sync classes are checked here too, before
+ * any port exists, so a missing one fails in gptp_open. */
 static bool check_selectors(struct gptp *g, char *err, size_t errlen)
 {
 	static const char *const domain_sels[] = {
@@ -153,7 +185,7 @@ static bool check_selectors(struct gptp *g, char *err, size_t errlen)
 		"interfaceName", "enabled", "asCapable", "portNumber", "remotePortNumber", "portRole",
 		"propagationDelay", "propagationDelayLimit", "minimumPropagationDelay", "maximumPropagationDelay",
 		"remoteClockIdentity", "localTimestampingMode", "remoteTimestampingMode",
-		"addClient:", "removeClient:", "getMetrics", NULL
+		"addClient:", "removeClient:", "registerAsyncCallbackError:", "deregisterAsyncCallbackError:", "getMetrics", NULL
 	};
 	static const char *const time_sels[] = {
 		"seconds", "nanoseconds", "grandmasterIdentity", "isPTPTimescale", "isTimeTraceable", "isFrequencyTraceable", NULL
@@ -168,10 +200,30 @@ static bool check_selectors(struct gptp *g, char *err, size_t errlen)
 		"lockState", "convertFromMachAbsoluteToDomainTime:",
 		"getMachAbsoluteRateRatioNumerator:denominator:machAnchor:andDomainAnchor:withError:", NULL
 	};
-	static const char *const manager_sels[] = { "availableClockIdentifiers", "clockWithClockIdentifier:", NULL };
+	static const char *const manager_sels[] = {
+		"availableClockIdentifiers", "clockWithClockIdentifier:", "addClient:", "removeClient:", NULL
+	};
 	static const char *const sync_sels[] = { "addUpdateClient:", "removeUpdateClient:", "registerAsyncCallback", "deregisterAsyncCallback", NULL };
 	static const char *const sync_manager_class_sels[] = { "sharedClockSyncManager", NULL };
 	static const char *const sync_manager_sels[] = { "clockSyncForClockIdentifier:pid:", NULL };
+	static const char *const clock_callbacks[] = {
+		"didChangeLockStateTo:forClock:", "didBeginClockGrandmasterChangeForClock:",
+		"didBeginClockGrandmasterChangeWithGrandmasterID:localPort:forClock:",
+		"didEndClockGrandmasterChangeForClock:",
+		"didEndClockGrandmasterChangeWithGrandmasterID:localPort:forClock:",
+		"didChangeClockMasterForClock:", "didChangeLocalPortWithGrandmasterID:localPort:forClock:",
+		"didResetClock:", "didProcessSync:", NULL
+	};
+	static const char *const port_callbacks[] = {
+		"didChangeASCapable:forPort:", "didSyncTimeoutForPort:", "didAnnounceTimeoutForPort:",
+		"didTerminateServiceForPort:", NULL
+	};
+	static const char *const manager_callbacks[] = { "interruptedConnectionForClockManager:", NULL };
+	static const char *const sync_callbacks[] = {
+		"updateWithSyncInfoValid:syncFlags:timeSyncTime:domainTimeHi:domainTimeLo:cumulativeScaledRate:"
+		"inverseCumulativeScaledRate:grandmasterID:localPortNumber:", NULL
+	};
+	static const char *const no_callbacks[] = { NULL };
 	struct { const char *cls; const char *const *sels; bool meta; } checks[] = {
 		{ "TSgPTPClock", domain_sels, false }, { "TSgPTPEthernetPort", port_sels, false }, { "TSgPTPTime", time_sels, false },
 		{ "TSClockMetrics", clock_metrics_sels, false }, { "TSPortMetrics", port_metrics_sels, false },
@@ -189,7 +241,22 @@ static bool check_selectors(struct gptp *g, char *err, size_t errlen)
 				return false;
 			}
 	}
-	if (!objc_getProtocol("TSDClockSyncPTPSyncClient")) { set_err(err, errlen, "TimeSync: protocol TSDClockSyncPTPSyncClient not found"); return false; }
+	struct { const char *name; const char *const *callbacks; } protocols[] = {
+		{ "TSClockClient", clock_callbacks }, { "TSgPTPNetworkPortClient", port_callbacks },
+		{ "TSClockManagerClient", manager_callbacks }, { "TSDClockSyncPTPSyncClient", sync_callbacks },
+		{ "TSDClockSyncGeneralSyncClient", no_callbacks }, { "TSDKernelClockClient", no_callbacks },
+	};
+	for (size_t i = 0; i < sizeof(protocols) / sizeof(protocols[0]); i++) {
+		Protocol *p = objc_getProtocol(protocols[i].name);
+		if (!p) { set_err(err, errlen, "TimeSync: protocol %s not found", protocols[i].name); return false; }
+		for (const char *const *s = protocols[i].callbacks; *s; s++) {
+			SEL sel = sel_registerName(*s);
+			if (!protocol_getMethodDescription(p, sel, NO, YES).name && !protocol_getMethodDescription(p, sel, YES, YES).name) {
+				set_err(err, errlen, "TimeSync: protocol %s does not declare %s", protocols[i].name, *s);
+				return false;
+			}
+		}
+	}
 	if (![g->domain isKindOfClass:objc_getClass("TSgPTPClock")]) {
 		set_err(err, errlen, "TimeSync: systemDomain is a %s, not a TSgPTPClock", class_getName(object_getClass(g->domain)));
 		return false;
@@ -211,7 +278,7 @@ gptp_t *gptp_open(uint64_t timeout_ns, char *err, size_t errlen)
 			return NULL;
 		}
 		struct gptp *g = calloc(1, sizeof(*g));
-		if (!g) return NULL;
+		if (!g) { set_err(err, errlen, "out of memory"); return NULL; }
 		g->clock_manager = SEND(msg_id_u64, (id)cm_class, "sharedClockManagerSyncWithTimeout:", timeout_ns);
 		if (!g->clock_manager) { set_err(err, errlen, "TimeSync: no clock manager within the timeout"); free(g); return NULL; }
 		g->gptp_manager = SEND(msg_id_u64, (id)gm_class, "sharedgPTPManagerSyncWithTimeout:", timeout_ns);
@@ -223,20 +290,41 @@ gptp_t *gptp_open(uint64_t timeout_ns, char *err, size_t errlen)
 		snprintf(g->version, sizeof(g->version), "%s", v ? [v UTF8String] : "unknown");
 		g->client = [GPTPClient new];
 		SEND(msg_void_id, g->domain, "addClient:", g->client);
-		if (class_respondsToSelector(cm_class, sel_registerName("addClient:")))
-			SEND(msg_void_id, g->clock_manager, "addClient:", g->client);
+		SEND(msg_void_id, g->clock_manager, "addClient:", g->client);
 		return g;
 	}
+}
+
+/* Deliver the port's events to the client.  The framework registers a clock
+ * for kernel notifications when it creates the object, but leaves a port to
+ * its user, who must also deregister it. */
+static void watch_port(struct gptp *g, id port)
+{
+	g->client.portTerminated = NO;
+	g->port = port;
+	SEND(msg_void_id, port, "addClient:", g->client);
+	g->port_events = SEND(msg_bool_perr, port, "registerAsyncCallbackError:", NULL);
+}
+
+static void unwatch_port(struct gptp *g)
+{
+	if (!g->port) return;
+	if (g->port_events) SEND(msg_bool_perr, g->port, "deregisterAsyncCallbackError:", NULL);
+	SEND(msg_void_id, g->port, "removeClient:", g->client);
+	g->port = nil;
+	g->port_events = false;
 }
 
 void gptp_close(gptp_t *g)
 {
 	if (!g) return;
 	@autoreleasepool {
+		gptp_set_event_handler(g, NULL, NULL);
 		gptp_sync_unsubscribe(g);
+		unwatch_port(g);
 		if (g->added_port) gptp_port_remove(g, NULL, 0);
-		else if (g->port) { SEND(msg_void_id, g->port, "removeClient:", g->client); g->port = nil; }
 		SEND(msg_void_id, g->domain, "removeClient:", g->client);
+		SEND(msg_void_id, g->clock_manager, "removeClient:", g->client);
 		g->client = nil;
 		g->domain = nil; g->gptp_manager = nil; g->clock_manager = nil; g->ifname = nil;
 	}
@@ -250,18 +338,19 @@ const char *gptp_framework_version(gptp_t *g)
 
 void gptp_set_event_handler(gptp_t *g, gptp_event_fn fn, void *ctx)
 {
-	g->client.fn = fn;
-	g->client.ctx = ctx;
+	[g->client setHandler:fn context:ctx];
 }
 
-/* The port object for the interface, from a fresh copy of the domain's
- * port list: the framework hands out new wrapper objects on each call. */
+/* The link-layer port object for the interface, from a fresh copy of the
+ * domain's port list: the framework hands out new wrapper objects on each
+ * call.  The class matters: the domain can also hold UDP and unicast ports on
+ * the same interface. */
 static id find_port(struct gptp *g)
 {
 	if (!g->ifname) return nil;
-	SEL if_sel = sel_registerName("interfaceName");
+	Class link_layer = objc_getClass("TSgPTPEthernetPort");
 	for (id p in SEND(msg_id, g->domain, "ports")) {
-		if (![p respondsToSelector:if_sel]) continue;
+		if (![p isKindOfClass:link_layer]) continue;
 		NSString *name = SEND(msg_id, p, "interfaceName");
 		if ([name isEqualToString:g->ifname]) return p;
 	}
@@ -271,6 +360,7 @@ static id find_port(struct gptp *g)
 bool gptp_port_add(gptp_t *g, const char *ifname, char *err, size_t errlen)
 {
 	@autoreleasepool {
+		unwatch_port(g);
 		g->ifname = [NSString stringWithUTF8String:ifname];
 		id existing = find_port(g);
 		if (!existing) {
@@ -289,8 +379,7 @@ bool gptp_port_add(gptp_t *g, const char *ifname, char *err, size_t errlen)
 				return false;
 			}
 		}
-		g->port = existing;
-		SEND(msg_void_id, g->port, "addClient:", g->client);
+		watch_port(g, existing);
 		return true;
 	}
 }
@@ -299,7 +388,7 @@ bool gptp_port_remove(gptp_t *g, char *err, size_t errlen)
 {
 	@autoreleasepool {
 		if (!g->ifname) return true;
-		if (g->port) { SEND(msg_void_id, g->port, "removeClient:", g->client); g->port = nil; }
+		unwatch_port(g);
 		id __autoreleasing e = nil;
 		bool ok = SEND(msg_bool_id_perr, g->domain, "removeLinkLayerPortFromInterfaceNamed:error:", g->ifname, &e);
 		if (!ok) set_err(err, errlen, "removing the gPTP port from %s: %s", [g->ifname UTF8String], nserr(e));
@@ -314,8 +403,13 @@ void gptp_port_state(gptp_t *g, struct gptp_port_state *st)
 	@autoreleasepool {
 		memset(st, 0, sizeof(*st));
 		id p = find_port(g);
+		/* A port that went away and came back is a new kernel object, and
+		 * the old registration does not cover it. */
+		if (!p || g->client.portTerminated) unwatch_port(g);
 		if (!p) return;
+		if (!g->port) watch_port(g, p);
 		st->present = true;
+		st->events = g->port_events;
 		st->enabled = SEND(msg_bool, p, "enabled");
 		st->as_capable = SEND(msg_bool, p, "asCapable");
 		st->port_number = SEND(msg_uint, p, "portNumber") & 0xffff;

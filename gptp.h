@@ -149,7 +149,7 @@ void gptp_set_event_handler(gptp_t *g, gptp_event_fn fn, void *ctx);
 bool gptp_port_add(gptp_t *g, const char *ifname, char *err, size_t errlen);
 bool gptp_port_remove(gptp_t *g, char *err, size_t errlen);
 /* present = false if no port.  Registers for events again if the port went away
- * and came back. */
+ * and came back, or if the last attempt failed. */
 void gptp_port_state(gptp_t *g, struct gptp_port_state *st);
 
 /* The domain. */

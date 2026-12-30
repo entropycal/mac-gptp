@@ -68,7 +68,7 @@ The lock state dropped to 1 for a few tens of milliseconds during a grandmaster 
 
 `gptp_port_state` fills a `struct gptp_port_state` for the port on an interface.
 It reports whether the port exists, is enabled and is asCapable, and whether the connection is registered for the port's events.
-If the port went away and came back, the function registers for its events again.
+If the port went away and came back, or if the last attempt failed, the function registers for its events again.
 It also reports the identity and port number of the peer, the propagation delay with its minimum, maximum and limit, and the timestamping modes.
 A timestamping mode of 1 means hardware timestamping.
 

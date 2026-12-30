@@ -404,8 +404,10 @@ void gptp_port_state(gptp_t *g, struct gptp_port_state *st)
 		memset(st, 0, sizeof(*st));
 		id p = find_port(g);
 		/* A port that went away and came back is a new kernel object, and
-		 * the old registration does not cover it. */
-		if (!p || g->client.portTerminated) unwatch_port(g);
+		 * the old registration does not cover it.  A port that is shutting
+		 * down can still be listed but refuses to register, so keep trying
+		 * until a registration succeeds. */
+		if (!p || !g->port_events || g->client.portTerminated) unwatch_port(g);
 		if (!p) return;
 		if (!g->port) watch_port(g, p);
 		st->present = true;

@@ -347,9 +347,11 @@ static bool read_port_state(struct gptp_port_state *port)
 		if (run.port_retry_failing) note("gPTP port on %s is available again", cfg.interface);
 		run.port_retry_failing = false;
 		run.next_port_retry_mach = 0;
-		if (!port->events && !run.port_events_missing)
+		/* a port that is shutting down is disabled and refuses to register */
+		bool missing = port->enabled && !port->events;
+		if (missing && !run.port_events_missing)
 			note("cannot register for the events of the gPTP port on %s; a sync or announce timeout will not restart settling", cfg.interface);
-		run.port_events_missing = !port->events;
+		run.port_events_missing = missing;
 		return false;
 	}
 	uint64_t now = mach_absolute_time();

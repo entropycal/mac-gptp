@@ -7,11 +7,10 @@
 typedef struct chrony_client chrony_client_t;
 
 /* Create a new chrony client
- * local_path_format: format string for local socket path (must contain %d for PID)
  * remote_path: path to chrony socket
  * Returns NULL on error
  */
-chrony_client_t *chrony_client_create(const char *local_path_format, const char *remote_path);
+chrony_client_t *chrony_client_create(const char *remote_path);
 
 /* Send a complete time sample to chrony: the source knows which second the
  * event belongs to, so chrony needs no other source to use it
@@ -29,10 +28,7 @@ int chrony_client_send_sample(chrony_client_t *client, const struct timeval *tv,
 /* Get the remote socket path */
 const char *chrony_client_remote_path(chrony_client_t *client);
 
-/* Get the local socket path */
-const char *chrony_client_local_path(chrony_client_t *client);
-
-/* Destroy chrony client and cleanup sockets */
+/* Destroy chrony client and close its socket */
 void chrony_client_destroy(chrony_client_t *client);
 
 #endif /* CHRONY_CLIENT_H */

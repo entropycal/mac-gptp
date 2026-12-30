@@ -12,8 +12,8 @@
  * Events (lock, loss of lock, grandmaster changes, chrony trouble) go to
  * stderr, or with --os-log to the unified log, where a launchd plist would
  * send them.  Measurements, one record per sample, go to the file named by
- * --log and nowhere else.  The framework delivers its callbacks on a thread
- * of its own; that thread only records what happened, and the main loop
+ * --log and nowhere else.  The framework delivers its callbacks on threads
+ * of its own; the callback only records what happened, and the main loop
  * writes everything.  libgptp talks to the framework; chrony-client.[ch] is
  * the SOCK client. */
 #include <errno.h>
@@ -33,6 +33,7 @@
 #include <os/log.h>
 #include <stdatomic.h>
 #include <sys/time.h>
+#include <sys/timex.h>
 #include "chrony-client.h"
 #include "gptp.h"
 
@@ -88,9 +89,10 @@ static mach_timebase_info_data_t timebase;
 static uint64_t start_mach;
 static volatile sig_atomic_t stop_flag;
 
-/* Events from the framework arrive on its thread.  That thread only
- * records them here; the main loop drains the ring and reports them.  One
- * producer, one consumer, so two atomic indices are enough. */
+/* Events from the framework arrive on its threads.  The callback only
+ * records them here; the main loop drains the ring and reports them.  libgptp
+ * calls the handler one event at a time, so there is one producer and one
+ * consumer, and two atomic indices are enough. */
 struct event { uint64_t mach; enum gptp_event ev; int64_t arg; };
 static struct {
 	struct event ring[EVENT_RING];
@@ -105,7 +107,7 @@ static struct {
 	bool have_state;
 	uint64_t settle_start_mach, settle_gm, next_port_retry_mach;
 	uint64_t samples, sent, state_changes, wide_brackets;
-	bool header_done, chrony_failing, mapping_failing, port_retry_failing;
+	bool header_done, chrony_failing, mapping_failing, port_retry_failing, port_events_missing;
 } run;
 
 /* ---- time helpers ---------------------------------------------------- */
@@ -140,17 +142,24 @@ static void note_at(uint64_t mach, const char *fmt, ...)
 }
 #define note(...) note_at(mach_absolute_time(), __VA_ARGS__)
 
-/* mach time bracketed around CLOCK_REALTIME; the narrowest of cfg.brackets
- * tries, false if every one was wider than --max-bracket (preempted). */
+/* mach time bracketed around the system clock; the narrowest of cfg.brackets
+ * tries, false if every one was wider than --max-bracket (preempted).
+ * ntp_gettime returns nanoseconds; CLOCK_REALTIME is truncated to 1 us. */
 static bool read_clocks(uint64_t *mach_mid, int64_t *realtime_ns, int64_t *width_ns)
 {
 	int64_t best = INT64_MAX;
 	for (unsigned i = 0; i < cfg.brackets; i++) {
+		struct ntptimeval t;
 		uint64_t m1 = mach_absolute_time();
-		uint64_t r = clock_gettime_nsec_np(CLOCK_REALTIME);
+		int r = ntp_gettime(&t);
 		uint64_t m2 = mach_absolute_time();
+		if (r < 0) continue;
 		int64_t w = gptp_mach_to_ns((int64_t)(m2 - m1));
-		if (w < best) { best = w; *mach_mid = m1 + (m2 - m1) / 2; *realtime_ns = (int64_t)r; }
+		if (w < best) {
+			best = w;
+			*mach_mid = m1 + (m2 - m1) / 2;
+			*realtime_ns = (int64_t)t.time.tv_sec * NS_PER_S + t.time.tv_nsec;
+		}
 	}
 	*width_ns = best;
 	return best <= (int64_t)(cfg.max_bracket_us * 1e3);
@@ -166,7 +175,7 @@ static bool gptp_ns_at(uint64_t mach, struct gptp_time *t, int64_t *ns)
 
 /* ---- events ----------------------------------------------------------- */
 
-/* On the framework's thread: record and return. */
+/* On one of the framework's threads: record and return. */
 static void on_event(void *ctx, enum gptp_event e, int64_t arg)
 {
 	(void)ctx;
@@ -211,11 +220,12 @@ static bool drain_events(void)
  * column table, so they cannot disagree. */
 struct col {
 	const char *name;
-	enum { COL_I, COL_U, COL_D, COL_S } kind;
+	enum { COL_I, COL_U, COL_D, COL_S, COL_NONE } kind;
 	int prec;
 	int64_t i; uint64_t u; double d; const char *s;
 };
 #define COL_I(n, v) { n, COL_I, 0, (v), 0, 0, NULL }
+#define COL_I_IF(n, valid, v) { n, (valid) ? COL_I : COL_NONE, 0, (v), 0, 0, NULL }
 #define COL_U(n, v) { n, COL_U, 0, 0, (v), 0, NULL }
 #define COL_D(n, p, v) { n, COL_D, (p), 0, 0, (v), NULL }
 #define COL_S(n, v) { n, COL_S, 0, 0, 0, 0, (v) }
@@ -227,6 +237,7 @@ static void col_value(FILE *f, const struct col *k, bool json)
 	case COL_U: fprintf(f, "%" PRIu64, k->u); break;
 	case COL_D: if (json && isnan(k->d)) fputs("null", f); else fprintf(f, "%.*f", k->prec, k->d); break;
 	case COL_S: fprintf(f, json ? "\"%s\"" : "%s", k->s); break;
+	case COL_NONE: fputs(json ? "null" : "nan", f); break;
 	}
 }
 
@@ -235,7 +246,7 @@ struct sample {
 	int64_t realtime_ns, bracket_ns;
 	bool bracket_ok, have_gptp, sent;
 	struct gptp_time gptp;
-	int64_t gptp_ns, offset_ns;	/* offset: gPTP-derived UTC minus system time */
+	int64_t gptp_ns, offset_ns;	/* offset: gPTP-derived UTC minus system time, meaningful from ST_SETTLING on */
 	struct gptp_domain_state dom;
 	struct gptp_port_state port;
 	struct gptp_mapping map;
@@ -273,7 +284,7 @@ static void log_line(const struct sample *s)
 		COL_I("gptp_ns", s->gptp_ns), COL_S("gptp_grandmaster", used),
 		COL_U("ptp_timescale", s->gptp.ptp_timescale), COL_U("time_traceable", s->gptp.time_traceable),
 		COL_U("freq_traceable", s->gptp.frequency_traceable),
-		COL_I("offset_ns", s->offset_ns), COL_U("sent", s->sent), COL_U("syncs", s->syncs),
+		COL_I_IF("offset_ns", run.state >= ST_SETTLING, s->offset_ns), COL_U("sent", s->sent), COL_U("syncs", s->syncs),
 		COL_U("gm_changes", s->met.gm_changes), COL_U("time_to_lock", s->met.time_to_lock),
 		COL_U("meas_total", s->met.port_total), COL_U("meas_ok", s->met.port_successful),
 		COL_U("meas_dropped", s->met.port_dropped), COL_U("meas_discarded", s->met.port_discarded),
@@ -336,6 +347,9 @@ static bool read_port_state(struct gptp_port_state *port)
 		if (run.port_retry_failing) note("gPTP port on %s is available again", cfg.interface);
 		run.port_retry_failing = false;
 		run.next_port_retry_mach = 0;
+		if (!port->events && !run.port_events_missing)
+			note("cannot register for the events of the gPTP port on %s; a sync or announce timeout will not restart settling", cfg.interface);
+		run.port_events_missing = !port->events;
 		return false;
 	}
 	uint64_t now = mach_absolute_time();
@@ -507,7 +521,7 @@ int main(int argc, char **argv)
 		log_out = fopen(cfg.log_path, "a");
 		if (!log_out) { note("measurement log %s: %s", cfg.log_path, strerror(errno)); return 1; }
 	}
-	chrony = chrony_client_create(NULL, cfg.sock_path);
+	chrony = chrony_client_create(cfg.sock_path);
 	if (!chrony) {
 		note("cannot create the chrony client for %s: %s", cfg.sock_path, strerror(errno));
 		if (log_out) fclose(log_out);
@@ -535,7 +549,7 @@ int main(int argc, char **argv)
 		gptp_domain_state(ts, &d); gptp_port_state(ts, &p);
 		note("gPTP port %u on %s (timestamping mode %u, propagation delay limit %u ns); own clock identity %016" PRIx64 ", grandmaster %016" PRIx64 ", lock state %d; UTC offset %d s",
 		     p.port_number, cfg.interface, p.local_timestamping_mode, p.propagation_delay_limit_ns, d.clock_identity, d.grandmaster_identity, d.lock_state, cfg.utc_offset);
-		note("chrony samples to %s from %s", chrony_client_remote_path(chrony), chrony_client_local_path(chrony));
+		note("chrony samples to %s", chrony_client_remote_path(chrony));
 	}
 
 	struct sigaction sa = { .sa_handler = on_signal };

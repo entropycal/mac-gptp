@@ -14,10 +14,11 @@
  * edge's position after the gPTP second, median of every edge in the run,
  * estimates the bias and goes to stdout in seconds.
  *
- * Each edge is only known to half its polling bracket, about 45 us on a
- * quiet Mac, so the run length sets the precision: about 3 us after ten
- * minutes, about 1.5 us after an hour.  Below that the number is limited by
- * the mapping's own fixed offset, which nothing on the Mac can measure.
+ * Each edge is only known to within the two reads around it, about 90 us
+ * either way on a quiet Mac, so the run length sets the precision: about 3 us
+ * after ten minutes, about 1.5 us after an hour.  Below that the number is
+ * limited by the mapping's own fixed offset, which nothing on the Mac can
+ * measure.
  *
  * Needs no privilege.  If gptp-refclock is running, its gPTP port is
  * used; otherwise one is added for the run. */
@@ -45,7 +46,7 @@
 
 #define DEFAULT_TIME_S 600.0		/* -t: about 600 edges, median good to about 3 us */
 #define DEFAULT_WINDOW_US 100000.0	/* either side of the predicted pulse */
-#define DEFAULT_MAX_UNCERTAINTY_US 150.0	/* half the bracket; about 45 us when the Mac is quiet */
+#define DEFAULT_MAX_UNCERTAINTY_US 300.0	/* furthest the edge can be from its timestamp; about 90 us when the Mac is quiet */
 #define DEFAULT_UTC_OFFSET 37		/* TAI - UTC since 2017-01-01 */
 #define DEFAULT_REPORT_S 60.0
 #define DEFAULT_TIMEOUT_S 2.0		/* waiting for the TimeSync daemon */
@@ -164,35 +165,38 @@ enum poll_result { POLL_STOPPED, POLL_EMPTY, POLL_CAUGHT, POLL_ERROR };
 
 /* Poll the pin back to back from open until an edge or close.  The edge is
  * midway between the last read that saw CTS asserted and the first that saw
- * it clear, each read placed at the midpoint of its own mach bracket. */
-static enum poll_result poll_edge(uint64_t open_time, uint64_t close_time, uint64_t *edge, uint64_t *bracket, int64_t *read_realtime_ns)
+ * it clear, each read placed at the midpoint of its own mach bracket.  A read
+ * can sample the pin at any point in its bracket, so the uncertainty reaches
+ * from the start of the first read to the end of the second. */
+static enum poll_result poll_edge(uint64_t open_time, uint64_t close_time, uint64_t *edge, uint64_t *uncertainty, int64_t *read_realtime_ns)
 {
 	bool have_prev = false, prev_cts = false;
-	uint64_t prev_mid = 0;
+	uint64_t prev_start = 0, prev_mid = 0;
 	int status;
 	if (!wait_until(open_time)) return POLL_STOPPED;
 	for (;;) {
-		uint64_t before = mach_absolute_time();
-		if (before >= close_time) return POLL_EMPTY;
+		uint64_t start = mach_absolute_time();
+		if (start >= close_time) return POLL_EMPTY;
 		if (stop_flag) return POLL_STOPPED;
 		if (ioctl(fd, TIOCMGET, &status) < 0) return POLL_ERROR;
-		uint64_t mid = before + (mach_absolute_time() - before) / 2;
+		uint64_t end = mach_absolute_time(), mid = start + (end - start) / 2;
 		bool cts = (status & TIOCM_CTS) != 0;
 		if (have_prev && prev_cts && !cts) {
 			*edge = prev_mid + (mid - prev_mid) / 2;
-			*bracket = mid - prev_mid;
+			uint64_t early = *edge - prev_start, late = end - *edge;
+			*uncertainty = early > late ? early : late;
 			*read_realtime_ns = (int64_t)clock_gettime_nsec_np(CLOCK_REALTIME);
 			return POLL_CAUGHT;
 		}
-		have_prev = true; prev_cts = cts; prev_mid = mid;
+		have_prev = true; prev_cts = cts; prev_start = start; prev_mid = mid;
 	}
 }
 
 /* ---- the gPTP side ------------------------------------------------------- */
 
-/* Whether the domain follows an external grandmaster on the PTP timescale;
- * the reason is reported when it changes. */
-static bool domain_locked(void)
+/* Whether the domain follows an external grandmaster on the PTP timescale,
+ * and which one; the reason is reported when it changes. */
+static bool domain_locked(uint64_t *grandmaster)
 {
 	struct gptp_domain_state d; struct gptp_port_state p; struct gptp_time t;
 	gptp_port_state(ts, &p);
@@ -224,23 +228,26 @@ static bool domain_locked(void)
 		else note("waiting: %s", why);
 	}
 	run.locked = locked; run.have_state = true;
+	*grandmaster = d.grandmaster_identity;
 	return locked;
 }
 
-static bool gptp_ns_at(uint64_t mach, int64_t *ns)
+/* gPTP time at a mach time; false unless it comes from the given grandmaster,
+ * since the timescale can step when the grandmaster changes */
+static bool gptp_ns_at(uint64_t mach, uint64_t grandmaster, int64_t *ns)
 {
 	struct gptp_time t;
-	if (!gptp_time_from_mach(ts, mach, &t)) return false;
+	if (!gptp_time_from_mach(ts, mach, &t) || !t.ptp_timescale || t.grandmaster_identity != grandmaster) return false;
 	*ns = gptp_time_to_ns(&t);
 	return true;
 }
 
 /* ---- recording --------------------------------------------------------- */
 
-/* One edge record, in the shape of satpulsetool sdp's extts event: the
- * edge's time on the gPTP clock as TAI seconds and nanoseconds, the system
- * time of the read that saw it as RFC 3339 UTC, and the bracket half-width
- * in seconds.  The space-separated form puts the read's date and time
+/* One edge record, with the timestamp and tRead fields of satpulsetool sdp's
+ * extts event: the edge's time on the gPTP clock as TAI seconds and
+ * nanoseconds, the system time of the read that saw it as RFC 3339 UTC, and the
+ * uncertainty in seconds.  The space-separated form puts the read's date and time
  * first, as chrony's logs do. */
 static void log_edge(int64_t edge_ns, int64_t read_realtime_ns, double unc_us)
 {
@@ -301,12 +308,12 @@ static void usage(const char *prog)
 "  -t SECONDS              how long to collect edges (%g); an hour gets about 1.5 us\n"
 "      --window US         poll either side of the predicted second (%g)\n"
 "      --window-margin US  minimum lead before opening a polling window (%g)\n"
-"      --max-uncertainty US  reject an edge whose half bracket exceeds this (%g)\n"
+"      --max-uncertainty US  reject an edge that could be further than this from its timestamp (%g)\n"
 "      --utc-offset N      TAI minus UTC in seconds (%d)\n"
 "      --report SECONDS    progress on stderr this often (%g)\n"
 "      --state-interval S  seconds between state checks while waiting (%g)\n"
 "      --log PATH          one record per edge: read time (UTC), edge time (TAI), uncertainty\n"
-"  -j, --json              the record file as JSON lines, as satpulsetool sdp -j writes them\n"
+"  -j, --json              the record file as JSON lines instead of space-separated columns\n"
 "      --timeout SECONDS   wait this long for the TimeSync daemon (%g)\n"
 "      --debug             a note per edge\n"
 "  -h, --help\n"
@@ -407,13 +414,14 @@ int main(int argc, char **argv)
 			report("progress");
 			next_report = mach_absolute_time() + gptp_ns_to_mach((int64_t)llround(cfg.report_s * NS_PER_S));
 		}
-		if (!domain_locked()) {
+		uint64_t grandmaster;
+		if (!domain_locked(&grandmaster)) {
 			wait_until(mach_absolute_time() + gptp_ns_to_mach((int64_t)llround(cfg.state_interval_s * NS_PER_S)));
 			continue;
 		}
 		/* the next UTC second by gPTP, far enough away for the window to open */
 		int64_t now_ns;
-		if (!gptp_ns_at(mach_absolute_time(), &now_ns)) {
+		if (!gptp_ns_at(mach_absolute_time(), grandmaster, &now_ns)) {
 			wait_until(mach_absolute_time() + gptp_ns_to_mach((int64_t)llround(cfg.state_interval_s * NS_PER_S)));
 			continue;
 		}
@@ -424,22 +432,22 @@ int main(int argc, char **argv)
 		uint64_t open_time = gptp_mach_from_domain(ts, (uint64_t)(target - window_ns));
 		uint64_t close_time = gptp_mach_from_domain(ts, (uint64_t)(target + window_ns));
 		if (close_time > deadline) break;
-		uint64_t edge, bracket; int64_t read_realtime_ns = 0;
-		enum poll_result r = poll_edge(open_time, close_time, &edge, &bracket, &read_realtime_ns);
+		uint64_t edge, uncertainty; int64_t read_realtime_ns = 0;
+		enum poll_result r = poll_edge(open_time, close_time, &edge, &uncertainty, &read_realtime_ns);
 		if (r == POLL_STOPPED) break;
 		if (r == POLL_ERROR) { note("ioctl(TIOCMGET) on %s: %s", cfg.device, strerror(errno)); failed = true; break; }
 		run.windows++;
 		if (r == POLL_EMPTY) { run.empty++; if (cfg.debug) note("no edge in the window"); continue; }
-		double unc_us = (double)gptp_mach_to_ns((int64_t)bracket) / 2 * 1e-3;
+		double unc_us = (double)gptp_mach_to_ns((int64_t)uncertainty) * 1e-3;
 		if (unc_us > cfg.max_uncertainty_us) {
 			run.rejected++;
 			if (cfg.debug) note("edge rejected: uncertainty %.1f us", unc_us);
 			continue;
 		}
 		int64_t edge_ns;
-		if (!gptp_ns_at(edge, &edge_ns)) {
+		if (!gptp_ns_at(edge, grandmaster, &edge_ns)) {
 			run.rejected++;
-			if (cfg.debug) note("edge rejected: gPTP conversion failed");
+			if (cfg.debug) note("edge rejected: no gPTP time from grandmaster %016" PRIx64, grandmaster);
 			continue;
 		}
 		double pos_us = (double)(edge_ns - target) * 1e-3;
@@ -454,6 +462,6 @@ int main(int argc, char **argv)
 	if (log_out) fclose(log_out);
 	if (failed) return 1;
 	if (!run.n) { fprintf(stderr, "no usable edge: nothing to report\n"); return 1; }
-	printf("%.1e\n", quantile(run.pos_us, run.n, 0.5) * 1e-6);
+	printf("%.9f\n", quantile(run.pos_us, run.n, 0.5) * 1e-6);
 	return 0;
 }
